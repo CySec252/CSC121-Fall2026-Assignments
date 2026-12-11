@@ -1,34 +1,65 @@
-"""BBQ Cook Log — v1.0 prototype (in-memory only).
+"""BBQ Cook Log — estimated timing and local SQLite history.
 
 Install the GUI dependency on Windows with: py -m pip install customtkinter
 Run with: py bbq_planner.py
+
+Cook duration is a rough planning estimate, not a food-safety guarantee.
+The simple model uses hours per pound at 250°F, adjusted inversely for pit
+temperature. Real cook times vary with meat shape, thickness, pit behavior,
+wrapping, and other conditions. Always use a thermometer to judge doneness.
 """
 
+from datetime import datetime, time, timedelta
+from pathlib import Path
 import re
+import sqlite3
 import tkinter.messagebox as messagebox
 
 import customtkinter as ctk
+
+
+DB_PATH = Path(__file__).resolve().with_name("bbq_cooks.db")
+
+# Approximate planning rates at a 250°F pit temperature, in hours per pound.
+# These are deliberately simple, editable rules of thumb.
+HOURS_PER_POUND = {
+    "brisket": 1.25,
+    "pork butt": 1.5,
+    "pork shoulder": 1.5,
+    "ribs": 0.75,
+}
+DEFAULT_HOURS_PER_POUND = 1.0
+
+
+def estimate_duration(meat_cut, weight_lbs, pit_temp_f):
+    """Return an approximate duration in hours using the rules above."""
+    cut = meat_cut.casefold()
+    rate = next(
+        (hours for name, hours in HOURS_PER_POUND.items() if name in cut),
+        DEFAULT_HOURS_PER_POUND,
+    )
+    return weight_lbs * rate * (250.0 / pit_temp_f)
 
 
 class BBQPlanner(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("BBQ Cook Log")
-        self.geometry("760x680")
-        self.minsize(620, 580)
+        self.geometry("760x700")
+        self.minsize(620, 600)
 
         ctk.set_appearance_mode("system")
         ctk.set_default_color_theme("green")
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(4, weight=1)
 
         ctk.CTkLabel(
             self, text="BBQ Cook Log", font=ctk.CTkFont(size=28, weight="bold")
         ).grid(row=0, column=0, padx=24, pady=(22, 4), sticky="w")
         ctk.CTkLabel(
             self,
-            text="Record your cook details. Entries stay in this window for this session.",
+            text="Log a cook and get a rough timing estimate. History is saved on this computer.",
             text_color=("gray35", "gray70"),
         ).grid(row=1, column=0, padx=24, pady=(0, 16), sticky="w")
 
@@ -61,7 +92,66 @@ class BBQPlanner(ctk.CTk):
         ).grid(row=3, column=0, padx=24, pady=(0, 8), sticky="w")
         self.log = ctk.CTkTextbox(self, wrap="word", state="disabled")
         self.log.grid(row=4, column=0, padx=24, pady=(0, 24), sticky="nsew")
-        self.grid_rowconfigure(4, weight=1)
+
+        self.initialize_database()
+        self.load_cooks()
+
+    def connect(self):
+        return sqlite3.connect(DB_PATH)
+
+    def initialize_database(self):
+        with self.connect() as connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS cooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    meat_cut TEXT NOT NULL,
+                    weight_lbs REAL NOT NULL,
+                    pit_temp_f REAL NOT NULL,
+                    start_time TEXT NOT NULL,
+                    target_temp_f REAL NOT NULL,
+                    estimated_hours REAL NOT NULL,
+                    estimated_finish TEXT NOT NULL,
+                    logged_at TEXT NOT NULL
+                )"""
+            )
+
+    @staticmethod
+    def cook_text(row):
+        (meat_cut, weight, pit_temp, start_time, target_temp,
+         duration_hours, finish_iso, _logged_at) = row
+        finish = datetime.fromisoformat(finish_iso)
+        return (
+            f"Meat Cut: {meat_cut}\n"
+            f"Weight (lbs): {weight:g}\n"
+            f"Pit Temperature (°F): {pit_temp:g}\n"
+            f"Start Time (HH:MM): {start_time}\n"
+            f"Target Internal Temp (°F): {target_temp:g}\n"
+            f"Estimated Duration: {duration_hours:.1f} hours\n"
+            f"Estimated Finish: {finish.strftime('%I:%M %p on %b %d').lstrip('0')}\n"
+        )
+
+    def append_to_log(self, text):
+        self.log.configure(state="normal")
+        if self.log.get("1.0", "end").strip():
+            self.log.insert("end", "\n" + "─" * 42 + "\n")
+        self.log.insert("end", text + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def load_cooks(self):
+        try:
+            with self.connect() as connection:
+                rows = connection.execute(
+                    """SELECT meat_cut, weight_lbs, pit_temp_f, start_time,
+                              target_temp_f, estimated_hours, estimated_finish, logged_at
+                       FROM cooks ORDER BY id"""
+                ).fetchall()
+            for row in rows:
+                self.append_to_log(self.cook_text(row))
+        except (sqlite3.Error, OSError) as error:
+            messagebox.showerror(
+                "Database error", f"Could not load saved cooks:\n{error}", parent=self
+            )
 
     def log_cook(self):
         values = {name: entry.get().strip() for name, entry in self.entries.items()}
@@ -81,20 +171,40 @@ class BBQPlanner(ctk.CTk):
             )
             return
 
-        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", values["Start Time (HH:MM)"]):
+        start_text = values["Start Time (HH:MM)"]
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start_text):
             messagebox.showerror(
                 "Invalid time", "Enter the start time in 24-hour HH:MM format, such as 06:30.", parent=self
             )
             return
 
-        lines = [f"{name}: {value}" for name, value in values.items()]
-        self.log.configure(state="normal")
-        if self.log.get("1.0", "end").strip():
-            self.log.insert("end", "\n" + "─" * 42 + "\n")
-        self.log.insert("end", "\n".join(lines) + "\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
+        duration_hours = estimate_duration(values["Meat Cut"], weight, pit_temp)
+        start_clock = datetime.strptime(start_text, "%H:%M").time()
+        start_datetime = datetime.combine(datetime.now().date(), start_clock)
+        finish_datetime = start_datetime + timedelta(hours=duration_hours)
+        finish_iso = finish_datetime.isoformat(timespec="minutes")
+        logged_at = datetime.now().isoformat(timespec="seconds")
 
+        record = (
+            values["Meat Cut"], weight, pit_temp, start_text, target_temp,
+            duration_hours, finish_iso, logged_at,
+        )
+        try:
+            with self.connect() as connection:
+                connection.execute(
+                    """INSERT INTO cooks (
+                           meat_cut, weight_lbs, pit_temp_f, start_time, target_temp_f,
+                           estimated_hours, estimated_finish, logged_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    record,
+                )
+        except (sqlite3.Error, OSError) as error:
+            messagebox.showerror(
+                "Database error", f"Could not save this cook:\n{error}", parent=self
+            )
+            return
+
+        self.append_to_log(self.cook_text(record))
         for entry in self.entries.values():
             entry.delete(0, "end")
 
