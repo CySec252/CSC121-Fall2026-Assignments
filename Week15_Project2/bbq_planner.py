@@ -9,7 +9,8 @@ temperature. Real cook times vary with meat shape, thickness, pit behavior,
 wrapping, and other conditions. Always use a thermometer to judge doneness.
 """
 
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -93,27 +94,38 @@ class BBQPlanner(ctk.CTk):
         self.log = ctk.CTkTextbox(self, wrap="word", state="disabled")
         self.log.grid(row=4, column=0, padx=24, pady=(0, 24), sticky="nsew")
 
-        self.initialize_database()
-        self.load_cooks()
+        self.database_ready = self.initialize_database()
+        if self.database_ready:
+            self.load_cooks()
 
     def connect(self):
-        return sqlite3.connect(DB_PATH)
+        return sqlite3.connect(DB_PATH, timeout=10)
 
     def initialize_database(self):
-        with self.connect() as connection:
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS cooks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    meat_cut TEXT NOT NULL,
-                    weight_lbs REAL NOT NULL,
-                    pit_temp_f REAL NOT NULL,
-                    start_time TEXT NOT NULL,
-                    target_temp_f REAL NOT NULL,
-                    estimated_hours REAL NOT NULL,
-                    estimated_finish TEXT NOT NULL,
-                    logged_at TEXT NOT NULL
-                )"""
+        try:
+            with self.connect() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS cooks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        meat_cut TEXT NOT NULL,
+                        weight_lbs REAL NOT NULL,
+                        pit_temp_f REAL NOT NULL,
+                        start_time TEXT NOT NULL,
+                        target_temp_f REAL NOT NULL,
+                        estimated_hours REAL NOT NULL,
+                        estimated_finish TEXT NOT NULL,
+                        logged_at TEXT NOT NULL
+                    )"""
+                )
+            return True
+        except (sqlite3.Error, OSError) as error:
+            messagebox.showerror(
+                "Database error",
+                f"Could not open or initialize the cook database:\n{error}\n\n"
+                f"Database path: {DB_PATH}",
+                parent=self,
             )
+            return False
 
     @staticmethod
     def cook_text(row):
@@ -147,7 +159,11 @@ class BBQPlanner(ctk.CTk):
                        FROM cooks ORDER BY id"""
                 ).fetchall()
             for row in rows:
-                self.append_to_log(self.cook_text(row))
+                try:
+                    self.append_to_log(self.cook_text(row))
+                except (ValueError, TypeError, OverflowError) as error:
+                    # Keep one malformed or manually edited row from hiding the rest.
+                    print(f"Skipping invalid cook record: {error}")
         except (sqlite3.Error, OSError) as error:
             messagebox.showerror(
                 "Database error", f"Could not load saved cooks:\n{error}", parent=self
@@ -163,11 +179,35 @@ class BBQPlanner(ctk.CTk):
             weight = float(values["Weight (lbs)"])
             pit_temp = float(values["Pit Temperature (°F)"])
             target_temp = float(values["Target Internal Temp (°F)"])
-            if weight <= 0 or pit_temp <= 0 or target_temp <= 0:
+            if not all(math.isfinite(number) for number in (weight, pit_temp, target_temp)):
                 raise ValueError
         except ValueError:
             messagebox.showerror(
-                "Invalid number", "Weight and temperatures must be positive numbers.", parent=self
+                "Invalid number", "Enter ordinary numeric values. NaN and infinity are not valid.", parent=self
+            )
+            return
+
+        if not 0.1 <= weight <= 500:
+            messagebox.showerror(
+                "Weight out of range", "Weight must be between 0.1 and 500 lbs.", parent=self
+            )
+            return
+        if not 100 <= pit_temp <= 1000:
+            messagebox.showerror(
+                "Pit temperature out of range",
+                "Pit temperature must be between 100°F and 1000°F.", parent=self
+            )
+            return
+        if not 32 <= target_temp <= 300:
+            messagebox.showerror(
+                "Target temperature out of range",
+                "Target internal temperature must be between 32°F and 300°F.", parent=self
+            )
+            return
+        meat_cut = values["Meat Cut"]
+        if len(meat_cut) > 80:
+            messagebox.showerror(
+                "Meat cut too long", "Meat Cut must be 80 characters or fewer.", parent=self
             )
             return
 
@@ -178,15 +218,29 @@ class BBQPlanner(ctk.CTk):
             )
             return
 
-        duration_hours = estimate_duration(values["Meat Cut"], weight, pit_temp)
-        start_clock = datetime.strptime(start_text, "%H:%M").time()
-        start_datetime = datetime.combine(datetime.now().date(), start_clock)
-        finish_datetime = start_datetime + timedelta(hours=duration_hours)
+        duration_hours = estimate_duration(meat_cut, weight, pit_temp)
+        if not math.isfinite(duration_hours) or duration_hours > 24 * 365:
+            messagebox.showerror(
+                "Estimate out of range",
+                "These values produce an impractical estimate. Check weight and pit temperature.",
+                parent=self,
+            )
+            return
+        try:
+            start_clock = datetime.strptime(start_text, "%H:%M").time()
+            start_datetime = datetime.combine(datetime.now().date(), start_clock)
+            finish_datetime = start_datetime + timedelta(hours=duration_hours)
+        except (ValueError, OverflowError):
+            messagebox.showerror(
+                "Could not calculate finish time",
+                "Check the start time and cook values, then try again.", parent=self
+            )
+            return
         finish_iso = finish_datetime.isoformat(timespec="minutes")
         logged_at = datetime.now().isoformat(timespec="seconds")
 
         record = (
-            values["Meat Cut"], weight, pit_temp, start_text, target_temp,
+            meat_cut, weight, pit_temp, start_text, target_temp,
             duration_hours, finish_iso, logged_at,
         )
         try:
@@ -204,6 +258,7 @@ class BBQPlanner(ctk.CTk):
             )
             return
 
+        self.database_ready = True
         self.append_to_log(self.cook_text(record))
         for entry in self.entries.values():
             entry.delete(0, "end")
